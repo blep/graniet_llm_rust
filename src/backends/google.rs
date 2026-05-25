@@ -53,7 +53,6 @@ use crate::{
     error::LLMError,
     models::{ModelListRawEntry, ModelListRequest, ModelListResponse, ModelsProvider},
     stt::SpeechToTextProvider,
-    tts::TextToSpeechProvider,
     FunctionCall, LLMProvider, ToolCall,
 };
 use async_trait::async_trait;
@@ -139,11 +138,25 @@ pub struct Google {
     pub client: Client,
 }
 
+/// System instruction sent as a top-level field (correct Gemini API format)
+#[derive(Serialize)]
+struct GoogleSystemInstruction {
+    parts: Vec<GoogleSystemPart>,
+}
+
+#[derive(Serialize)]
+struct GoogleSystemPart {
+    text: String,
+}
+
 /// Request body for chat completions
 #[derive(Serialize)]
 struct GoogleChatRequest<'a> {
     /// List of conversation messages
     contents: Vec<GoogleChatContent<'a>>,
+    /// System instruction (separate from conversation contents)
+    #[serde(skip_serializing_if = "Option::is_none", rename = "systemInstruction")]
+    system_instruction: Option<GoogleSystemInstruction>,
     /// Optional generation parameters
     #[serde(skip_serializing_if = "Option::is_none", rename = "generationConfig")]
     generation_config: Option<GoogleGenerationConfig>,
@@ -151,7 +164,7 @@ struct GoogleChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<GoogleTool>>,
     /// Service tier ("standard", "flex", or "priority")
-    #[serde(skip_serializing_if = "Option::is_none", rename = "service_tier")]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "serviceTier")]
     service_tier: Option<&'a GoogleServiceTier>,
 }
 
@@ -172,6 +185,7 @@ enum GoogleContentPart<'a> {
     #[serde(rename = "text")]
     Text(&'a str),
     InlineData(GoogleInlineData),
+    FileData(GoogleFileData),
     FunctionCall(GoogleFunctionCall),
     #[serde(rename = "functionResponse")]
     FunctionResponse(GoogleFunctionResponse),
@@ -179,8 +193,17 @@ enum GoogleContentPart<'a> {
 
 #[derive(Serialize)]
 struct GoogleInlineData {
+    #[serde(rename = "mimeType")]
     mime_type: String,
     data: String,
+}
+
+#[derive(Serialize)]
+struct GoogleFileData {
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(rename = "fileUri")]
+    file_uri: String,
 }
 
 /// Configuration parameters for text generation
@@ -198,11 +221,11 @@ struct GoogleGenerationConfig {
     /// Top-k sampling parameter
     #[serde(skip_serializing_if = "Option::is_none", rename = "topK")]
     top_k: Option<u32>,
-    /// The MIME type of the response
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The MIME type of the response (v1beta: responseMimeType)
+    #[serde(skip_serializing_if = "Option::is_none", rename = "responseMimeType")]
     response_mime_type: Option<GoogleResponseMimeType>,
-    /// A schema for structured output
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// A schema for structured output (v1beta: responseSchema)
+    #[serde(skip_serializing_if = "Option::is_none", rename = "responseSchema")]
     response_schema: Option<Value>,
 }
 
@@ -587,7 +610,7 @@ impl Google {
         Self {
             config: Arc::new(GoogleConfig {
                 api_key: api_key.into(),
-                model: model.unwrap_or_else(|| "gemini-1.5-flash".to_string()),
+                model: model.unwrap_or_else(|| "gemini-2.5-flash".to_string()),
                 max_tokens,
                 temperature,
                 system,
@@ -653,6 +676,40 @@ impl Google {
 
 const AUDIO_UNSUPPORTED: &str = "Audio messages are not supported by Google chat";
 
+/// Recursively convert all `"type"` values in a JSON Schema to uppercase, as required
+/// by Gemini's `responseSchema` field (`Schema.Type` is a proto enum: STRING, INTEGER, OBJECT…).
+fn normalize_schema_types_for_gemini(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            if let Some(t) = obj.get_mut("type") {
+                if let Some(s) = t.as_str() {
+                    *t = Value::String(s.to_uppercase());
+                }
+            }
+            for v in obj.values_mut() {
+                normalize_schema_types_for_gemini(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                normalize_schema_types_for_gemini(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse a `data:` URI (e.g. `data:image/png;base64,...`) into `(mime_type, base64_data)`.
+/// Returns `None` if the format is not recognised.
+fn parse_data_uri(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("data:")?;
+    let semi = rest.find(';')?;
+    let mime = rest[..semi].to_string();
+    let after_semi = &rest[semi + 1..];
+    let b64 = after_semi.strip_prefix("base64,")?;
+    Some((mime, b64.to_string()))
+}
+
 #[async_trait]
 impl ChatProvider for Google {
     /// Sends a chat request to Google's Gemini API.
@@ -672,19 +729,16 @@ impl ChatProvider for Google {
 
         let mut chat_contents = Vec::with_capacity(messages.len());
 
-        // Add system message if present
-        if let Some(system) = &self.config.system {
-            chat_contents.push(GoogleChatContent {
-                role: "user",
-                parts: vec![GoogleContentPart::Text(system)],
-            });
-        }
+        // Build system instruction using the correct top-level field
+        let system_instruction = self.config.system.as_ref().map(|system| GoogleSystemInstruction {
+            parts: vec![GoogleSystemPart { text: system.clone() }],
+        });
 
-        // Add conversation messages in pairs to maintain context
+        // Add conversation messages
         for msg in messages {
-            // For tool results, we need to use "function" role
+            // Tool results are sent by the "user" side with functionResponse parts
             let role = match &msg.message_type {
-                MessageType::ToolResult(_) => "function",
+                MessageType::ToolResult(_) => "user",
                 _ => match msg.role {
                     ChatRole::User => "user",
                     ChatRole::Assistant => "model",
@@ -701,7 +755,19 @@ impl ChatProvider for Google {
                             data: BASE64.encode(raw_bytes),
                         })]
                     }
-                    MessageType::ImageURL(_) => unimplemented!(),
+                    MessageType::ImageURL(url) => {
+                        if let Some((mime, b64)) = parse_data_uri(url) {
+                            vec![GoogleContentPart::InlineData(GoogleInlineData {
+                                mime_type: mime,
+                                data: b64,
+                            })]
+                        } else {
+                            vec![GoogleContentPart::FileData(GoogleFileData {
+                                mime_type: None,
+                                file_uri: url.clone(),
+                            })]
+                        }
+                    }
                     MessageType::Pdf(raw_bytes) => {
                         vec![GoogleContentPart::InlineData(GoogleInlineData {
                             mime_type: "application/pdf".to_string(),
@@ -748,16 +814,15 @@ impl ChatProvider for Google {
         {
             None
         } else {
-            // If json_schema and json_schema.schema are not None, use json_schema.schema as the response schema and set response_mime_type to JSON
-            // Google's API doesn't need the schema to have a "name" field, so we can just use the schema directly.
+            // v1beta structured output: responseMimeType + responseSchema in generationConfig
             let (response_mime_type, response_schema) =
                 if let Some(json_schema) = &self.config.json_schema {
                     if let Some(schema) = &json_schema.schema {
-                        // If the schema has an "additionalProperties" field (as required by OpenAI), remove it as Google's API doesn't support it
                         let mut schema = schema.clone();
                         if let Some(obj) = schema.as_object_mut() {
                             obj.remove("additionalProperties");
                         }
+                        normalize_schema_types_for_gemini(&mut schema);
                         (Some(GoogleResponseMimeType::Json), Some(schema))
                     } else {
                         (None, None)
@@ -777,6 +842,7 @@ impl ChatProvider for Google {
 
         let req_body = GoogleChatRequest {
             contents: chat_contents,
+            system_instruction,
             generation_config,
             tools: None,
             service_tier: self.config.service_tier.as_ref(),
@@ -799,11 +865,16 @@ impl ChatProvider for Google {
         }
 
         let resp = request.send().await?;
-        log::debug!("Google Gemini HTTP status: {}", resp.status());
-        let resp = resp.error_for_status()?;
+        let status = resp.status();
+        log::debug!("Google Gemini HTTP status: {}", status);
 
-        // Get the raw response text for debugging
+        // Read body before checking status so error responses include the body
         let resp_text = resp.text().await?;
+        if !status.is_success() {
+            return Err(LLMError::HttpError(format!(
+                "HTTP status {status}: {resp_text}"
+            )));
+        }
 
         // Try to parse the response
         let json_resp: Result<GoogleChatResponse, serde_json::Error> =
@@ -843,19 +914,16 @@ impl ChatProvider for Google {
 
         let mut chat_contents = Vec::with_capacity(messages.len());
 
-        // Add system message if present
-        if let Some(system) = &self.config.system {
-            chat_contents.push(GoogleChatContent {
-                role: "user",
-                parts: vec![GoogleContentPart::Text(system)],
-            });
-        }
+        // Build system instruction using the correct top-level field
+        let system_instruction = self.config.system.as_ref().map(|system| GoogleSystemInstruction {
+            parts: vec![GoogleSystemPart { text: system.clone() }],
+        });
 
-        // Add conversation messages in pairs to maintain context
+        // Add conversation messages
         for msg in messages {
-            // For tool results, we need to use "function" role
+            // Tool results are sent by the "user" side with functionResponse parts
             let role = match &msg.message_type {
-                MessageType::ToolResult(_) => "function",
+                MessageType::ToolResult(_) => "user",
                 _ => match msg.role {
                     ChatRole::User => "user",
                     ChatRole::Assistant => "model",
@@ -872,7 +940,19 @@ impl ChatProvider for Google {
                             data: BASE64.encode(raw_bytes),
                         })]
                     }
-                    MessageType::ImageURL(_) => unimplemented!(),
+                    MessageType::ImageURL(url) => {
+                        if let Some((mime, b64)) = parse_data_uri(url) {
+                            vec![GoogleContentPart::InlineData(GoogleInlineData {
+                                mime_type: mime,
+                                data: b64,
+                            })]
+                        } else {
+                            vec![GoogleContentPart::FileData(GoogleFileData {
+                                mime_type: None,
+                                file_uri: url.clone(),
+                            })]
+                        }
+                    }
                     MessageType::Pdf(raw_bytes) => {
                         vec![GoogleContentPart::InlineData(GoogleInlineData {
                             mime_type: "application/pdf".to_string(),
@@ -919,17 +999,16 @@ impl ChatProvider for Google {
 
         // Build generation config
         let generation_config = {
-            // If json_schema and json_schema.schema are not None, use json_schema.schema as the response schema and set response_mime_type to JSON
-            // Google's API doesn't need the schema to have a "name" field, so we can just use the schema directly.
+            // v1beta structured output: responseMimeType + responseSchema in generationConfig
             let (response_mime_type, response_schema) =
                 if let Some(json_schema) = &self.config.json_schema {
                     if let Some(schema) = &json_schema.schema {
-                        // If the schema has an "additionalProperties" field (as required by OpenAI), remove it as Google's API doesn't support it
                         let mut schema = schema.clone();
 
                         if let Some(obj) = schema.as_object_mut() {
                             obj.remove("additionalProperties");
                         }
+                        normalize_schema_types_for_gemini(&mut schema);
 
                         (Some(GoogleResponseMimeType::Json), Some(schema))
                     } else {
@@ -951,6 +1030,7 @@ impl ChatProvider for Google {
 
         let req_body = GoogleChatRequest {
             contents: chat_contents,
+            system_instruction,
             generation_config,
             tools: google_tools,
             service_tier: self.config.service_tier.as_ref(),
@@ -977,12 +1057,16 @@ impl ChatProvider for Google {
 
         let resp = request.send().await?;
 
-        log::debug!("Google Gemini HTTP status (tool): {}", resp.status());
+        let status = resp.status();
+        log::debug!("Google Gemini HTTP status (tool): {}", status);
 
-        let resp = resp.error_for_status()?;
-
-        // Get the raw response text for debugging
+        // Read body before checking status so error responses include the body
         let resp_text = resp.text().await?;
+        if !status.is_success() {
+            return Err(LLMError::HttpError(format!(
+                "HTTP status {status}: {resp_text}"
+            )));
+        }
 
         // Try to parse the response
         let json_resp: Result<GoogleChatResponse, serde_json::Error> =
@@ -1054,12 +1138,9 @@ impl ChatProvider for Google {
             return Err(LLMError::AuthError("Missing Google API key".to_string()));
         }
         let mut chat_contents = Vec::with_capacity(messages.len());
-        if let Some(system) = &self.config.system {
-            chat_contents.push(GoogleChatContent {
-                role: "user",
-                parts: vec![GoogleContentPart::Text(system)],
-            });
-        }
+        let system_instruction = self.config.system.as_ref().map(|system| GoogleSystemInstruction {
+            parts: vec![GoogleSystemPart { text: system.clone() }],
+        });
         for msg in messages {
             let role = match msg.role {
                 ChatRole::User => "user",
@@ -1104,6 +1185,7 @@ impl ChatProvider for Google {
 
         let req_body = GoogleChatRequest {
             contents: chat_contents,
+            system_instruction,
             generation_config,
             tools: None,
             service_tier: self.config.service_tier.as_ref(),
@@ -1192,12 +1274,201 @@ impl EmbeddingProvider for Google {
     }
 }
 
+/// TTS generation config (extends GenerationConfig with audio modality)
+#[derive(Serialize)]
+struct GoogleTtsGenerationConfig {
+    #[serde(rename = "responseModalities")]
+    response_modalities: Vec<String>,
+    #[serde(rename = "speechConfig")]
+    speech_config: GoogleSpeechConfig,
+}
+
+#[derive(Serialize)]
+struct GoogleSpeechConfig {
+    #[serde(rename = "voiceConfig")]
+    voice_config: GoogleVoiceConfig,
+}
+
+#[derive(Serialize)]
+struct GoogleVoiceConfig {
+    #[serde(rename = "prebuiltVoiceConfig")]
+    prebuilt_voice_config: GooglePrebuiltVoiceConfig,
+}
+
+#[derive(Serialize)]
+struct GooglePrebuiltVoiceConfig {
+    #[serde(rename = "voiceName")]
+    voice_name: String,
+}
+
+/// TTS request body
+#[derive(Serialize)]
+struct GoogleTtsRequest {
+    contents: Vec<serde_json::Value>,
+    #[serde(rename = "generationConfig")]
+    generation_config: GoogleTtsGenerationConfig,
+}
+
+/// Partial response for TTS — audio is returned as inlineData in a part
+#[derive(Deserialize)]
+struct GoogleTtsResponse {
+    candidates: Vec<GoogleTtsCandidates>,
+}
+
+#[derive(Deserialize)]
+struct GoogleTtsCandidates {
+    content: GoogleTtsContent,
+}
+
+#[derive(Deserialize)]
+struct GoogleTtsContent {
+    parts: Vec<GoogleTtsPart>,
+}
+
+#[derive(Deserialize)]
+struct GoogleTtsPart {
+    #[serde(rename = "inlineData")]
+    inline_data: GoogleTtsInlineData,
+}
+
+#[derive(Deserialize)]
+struct GoogleTtsInlineData {
+    data: String,
+}
+
 #[async_trait]
 impl SpeechToTextProvider for Google {
-    async fn transcribe(&self, _audio: Vec<u8>) -> Result<String, LLMError> {
-        Err(LLMError::ProviderError(
-            "Google does not implement speech to text endpoint yet.".into(),
-        ))
+    /// Transcribes audio bytes by sending them as inline base64 data in a generateContent request.
+    async fn transcribe(&self, audio: Vec<u8>) -> Result<String, LLMError> {
+        if self.config.api_key.is_empty() {
+            return Err(LLMError::AuthError("Missing Google API key".to_string()));
+        }
+
+        let audio_b64 = BASE64.encode(&audio);
+
+        // Detect audio MIME type from the header bytes
+        let mime_type = if audio.starts_with(b"RIFF") {
+            "audio/wav"
+        } else if audio.starts_with(b"fLaC") {
+            "audio/flac"
+        } else if audio.starts_with(b"OggS") {
+            "audio/ogg"
+        } else {
+            "audio/mpeg" // assume MP3 / default
+        };
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            self.config.model,
+            self.config.api_key
+        );
+
+        let body = serde_json::json!({
+            "contents": [{
+                "parts": [
+                    {"text": "Transcribe the following audio accurately. Return only the transcription text, no commentary."},
+                    {"inlineData": {"mimeType": mime_type, "data": audio_b64}}
+                ]
+            }]
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LLMError::HttpError(e.to_string()))?;
+
+        log::debug!("Google Gemini STT HTTP status: {}", resp.status());
+        let resp_text = resp.error_for_status()
+            .map_err(|e| LLMError::HttpError(e.to_string()))?
+            .text()
+            .await
+            .map_err(|e| LLMError::HttpError(e.to_string()))?;
+
+        let json_resp: GoogleChatResponse = serde_json::from_str(&resp_text)
+            .map_err(|e| LLMError::ResponseFormatError {
+                message: format!("Failed to decode Google STT response: {e}"),
+                raw_response: resp_text,
+            })?;
+
+        Ok(json_resp
+            .candidates
+            .first()
+            .map(|c| c.content.parts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(""))
+            .unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl crate::tts::TextToSpeechProvider for Google {
+    /// Converts text to speech using Gemini TTS models.
+    /// Uses the default voice "Kore". The model should be a TTS-capable model
+    /// such as "gemini-2.5-flash-preview-tts" or "gemini-3.1-flash-tts-preview".
+    async fn speech(&self, text: &str) -> Result<Vec<u8>, LLMError> {
+        if self.config.api_key.is_empty() {
+            return Err(LLMError::AuthError("Missing Google API key".to_string()));
+        }
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            self.config.model,
+            self.config.api_key
+        );
+
+        let req_body = GoogleTtsRequest {
+            contents: vec![serde_json::json!({
+                "parts": [{"text": text}]
+            })],
+            generation_config: GoogleTtsGenerationConfig {
+                response_modalities: vec!["AUDIO".to_string()],
+                speech_config: GoogleSpeechConfig {
+                    voice_config: GoogleVoiceConfig {
+                        prebuilt_voice_config: GooglePrebuiltVoiceConfig {
+                            voice_name: "Kore".to_string(),
+                        },
+                    },
+                },
+            },
+        };
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| LLMError::HttpError(e.to_string()))?;
+
+        log::debug!("Google Gemini TTS HTTP status: {}", resp.status());
+        let status = resp.status();
+        let resp_text = resp
+            .text()
+            .await
+            .map_err(|e| LLMError::HttpError(e.to_string()))?;
+        if !status.is_success() {
+            return Err(LLMError::HttpError(format!("HTTP status {status}: {resp_text}")));
+        }
+
+        let tts_resp: GoogleTtsResponse = serde_json::from_str(&resp_text)
+            .map_err(|e| LLMError::ResponseFormatError {
+                message: format!("Failed to decode Google TTS response: {e}"),
+                raw_response: resp_text,
+            })?;
+
+        let b64 = tts_resp
+            .candidates
+            .into_iter()
+            .next()
+            .and_then(|c| c.content.parts.into_iter().next())
+            .map(|p| p.inline_data.data)
+            .ok_or_else(|| LLMError::ProviderError("No audio data in Google TTS response".to_string()))?;
+
+        BASE64.decode(&b64).map_err(|e| LLMError::ResponseFormatError {
+            message: format!("Failed to decode base64 audio from Google TTS: {e}"),
+            raw_response: b64,
+        })
     }
 }
 
@@ -1304,9 +1575,6 @@ fn parse_google_sse_chunk(chunk: &str) -> Result<Option<crate::chat::StreamRespo
     }
     Ok(None)
 }
-
-#[async_trait]
-impl TextToSpeechProvider for Google {}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct GoogleModelEntry {
