@@ -99,6 +99,9 @@ pub trait OpenAIProviderConfig: Send + Sync {
     const SUPPORTS_REASONING_EFFORT: bool = false;
     /// Whether this provider supports structured output
     const SUPPORTS_STRUCTURED_OUTPUT: bool = false;
+    /// When true, send {"type":"json_object"} instead of {"type":"json_schema",...}.
+    /// Use for providers that support JSON mode but not the full json_schema response format.
+    const STRUCTURED_OUTPUT_USE_JSON_OBJECT: bool = false;
     /// Whether this provider supports parallel tool calls
     const SUPPORTS_PARALLEL_TOOL_CALLS: bool = false;
     /// Whether this provider supports stream options (like include_usage)
@@ -578,7 +581,14 @@ impl<T: OpenAIProviderConfig> ChatProvider for OpenAICompatibleProvider<T> {
         }
         let openai_msgs = self.prepare_messages(messages);
         let response_format: Option<OpenAIResponseFormat> = if T::SUPPORTS_STRUCTURED_OUTPUT {
-            self.config.json_schema.clone().map(|s| s.into())
+            if T::STRUCTURED_OUTPUT_USE_JSON_OBJECT {
+                self.config.json_schema.as_ref().map(|_| OpenAIResponseFormat {
+                    response_type: OpenAIResponseType::JsonObject,
+                    json_schema: None,
+                })
+            } else {
+                self.config.json_schema.clone().map(|s| s.into())
+            }
         } else {
             None
         };
