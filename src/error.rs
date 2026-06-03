@@ -35,10 +35,20 @@ pub enum LLMError {
     RetryExceeded { attempts: usize, last_error: String },
 }
 
-/// Converts reqwest HTTP errors into LlmErrors
+/// Converts reqwest HTTP errors into LlmErrors.
+/// Walks the full source chain so the underlying OS/network cause
+/// (e.g. "Connection refused", "timed out") is included in the message.
 impl From<reqwest::Error> for LLMError {
     fn from(err: reqwest::Error) -> Self {
-        LLMError::HttpError(err.to_string())
+        use std::error::Error as StdError;
+        let mut msg = err.to_string();
+        let mut source = err.source();
+        while let Some(cause) = source {
+            msg.push_str(": ");
+            msg.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        LLMError::HttpError(msg)
     }
 }
 
