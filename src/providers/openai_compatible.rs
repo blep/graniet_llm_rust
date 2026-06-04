@@ -951,7 +951,7 @@ fn create_openai_tool_stream(
 
                         Some(results)
                     }
-                    Err(e) => Some(vec![Err(LLMError::HttpError(e.to_string()))]),
+                    Err(e) => Some(vec![Err(e.into())]),
                 };
 
                 async move { result }
@@ -1322,7 +1322,7 @@ pub fn create_sse_stream(
                     }
                     parser.results.drain(..).collect::<Vec<_>>()
                 }
-                Err(e) => vec![Err(LLMError::HttpError(e.to_string()))],
+                Err(e) => vec![Err(e.into())],
             };
             futures::future::ready(Some(results))
         })

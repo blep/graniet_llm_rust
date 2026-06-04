@@ -41,7 +41,7 @@ where
 {
     let bytes = match chunk {
         Ok(bytes) => bytes,
-        Err(err) => return vec![Err(LLMError::HttpError(err.to_string()))],
+        Err(err) => return vec![Err(err.into())],
     };
 
     state.push_bytes(&bytes);
